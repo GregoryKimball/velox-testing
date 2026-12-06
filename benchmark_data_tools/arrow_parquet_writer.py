@@ -11,6 +11,9 @@ import pyarrow.parquet as pq
 _DICTIONARY_PAGE_BYTES = 1024 * 1024
 _MAX_DICTIONARY_FRACTION = 0.25
 _BATCH_ROWS = 122_880
+# GPU readers decode DELTA_BINARY_PACKED one page at a time, so a byte-only page limit leaves narrow delta
+# columns with a few multi-million-value pages that decode far slower than many small ones.
+_MAX_ROWS_PER_PAGE = 20_000
 
 
 class ArrowParquetOptions(NamedTuple):
@@ -72,6 +75,7 @@ def write_parquet_with_arrow(select_query, file_path, rows_per_row_group, conn, 
         column_encoding=options.column_encodings or None,
         store_decimal_as_integer=True,
         data_page_size=options.data_page_bytes,
+        max_rows_per_page=_MAX_ROWS_PER_PAGE,
         write_page_index=True,
         sorting_columns=sorting_columns,
     ) as writer:
