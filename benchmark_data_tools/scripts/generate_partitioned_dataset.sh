@@ -20,7 +20,8 @@ Usage: $(basename "$0") -b <tpch|tpcds> -s <scale factor> -d <data dir> [options
 Generate a decimal dataset whose tables are sorted by the keys in table_sort_keys.py (date keys first
 for fact tables) and split into files of about 128 MiB compressed. Files keep the usual
 <data dir>/<table>/<table>-<part>.parquet layout with no partition subdirectories, and each file holds
-a contiguous sort-key range.
+a contiguous sort-key range. Files are written by pyarrow with Snappy, ~1 MiB pages, and
+DELTA_BINARY_PACKED for integer, date, and decimal columns.
 
 Options:
   -b, --benchmark-type      tpch or tpcds.
@@ -52,4 +53,4 @@ done
 
 cd "$BENCHMARK_DATA_TOOLS_DIR"
 "$RUN_PY_SCRIPT" -p "$GENERATE_DATA_FILES" -- \
-    --sort-tables --target-file-bytes "$TARGET_FILE_BYTES" "${SCRIPT_ARGS[@]}"
+    --sort-tables --target-file-bytes "$TARGET_FILE_BYTES" --parquet-writer arrow "${SCRIPT_ARGS[@]}"

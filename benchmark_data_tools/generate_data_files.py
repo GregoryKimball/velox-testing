@@ -16,6 +16,7 @@ from typing import NamedTuple
 
 import duckdb
 import psutil
+from arrow_parquet_writer import ArrowParquetOptions, choose_arrow_parquet_options, write_parquet_with_arrow
 from duckdb_utils import copy_to_parquet, get_select_query, init_benchmark_tables
 from register_storage_config import register_storage_config
 from row_group_sizing import row_group_row_count_probe
@@ -106,8 +107,8 @@ def generate_data_files(args):
     if args.sort_tables and args.benchmark_type not in SORT_KEYS:
         raise ValueError(f"--sort-tables is not supported for {args.benchmark_type.upper()}")
 
-    if (args.sort_tables or args.target_file_bytes) and not args.use_duckdb:
-        raise ValueError("--sort-tables and --target-file-bytes require DuckDB generation")
+    if (args.sort_tables or args.target_file_bytes or args.parquet_writer == "arrow") and not args.use_duckdb:
+        raise ValueError("--sort-tables, --target-file-bytes, and --parquet-writer arrow require DuckDB generation")
 
     if args.target_file_bytes is not None and args.target_file_bytes <= 0:
         raise ValueError("--target-file-bytes must be a positive byte count")
@@ -263,11 +264,15 @@ def write_metadata(args, codec_defs=None, generator_version=None):
         "generator_version": generator_version,
         "scale_factor": args.scale_factor,
         "convert_decimals_to_floats": args.convert_decimals_to_floats,
-        "parquet_version": _PARQUET_VERSION if using_tpchgen else 1,
+        "parquet_version": _PARQUET_VERSION
+        if using_tpchgen
+        else (2 if args.parquet_writer == "arrow" else args.duckdb_parquet_version),
         "data_dir_path": str(Path(args.data_dir_path).resolve()),
         "max_rows_per_file": args.max_rows_per_file,
         "approx_row_group_bytes": args.approx_row_group_bytes,
     }
+    if not using_tpchgen:
+        metadata["parquet_writer"] = args.parquet_writer
     if args.target_file_bytes:
         metadata["target_file_bytes"] = args.target_file_bytes
     if args.sort_tables:
@@ -316,6 +321,7 @@ def materialize_tables(args, conn, probe_memory_limit):
         args.convert_decimals_to_floats,
         args.data_dir_path,
         probe_memory_limit,
+        args.duckdb_parquet_version,
     ) as probed_row_counts:
         if args.verbose:
             print(
@@ -374,6 +380,9 @@ class ExportTask(NamedTuple):
     query: str
     file_path: str
     rows_per_row_group: int
+    parquet_version: int
+    # None writes with DuckDB's COPY, otherwise with pyarrow.
+    arrow_options: ArrowParquetOptions | None
 
 
 def export_tables(args, row_group_rows, conn):
@@ -419,9 +428,24 @@ def plan_export_tasks(args, row_group_rows, conn):
         estimated_rows_per_row_group = row_group_rows.get(table_name, row_count)
         rows_per_row_group = max(min(estimated_rows_per_row_group, row_count), 1)
         rows_per_file = args.max_rows_per_file
+        sample_rows = min(row_count, 2 * rows_per_row_group)
+        sample_start = (row_count - sample_rows) // 2
+        # The middle of the table is representative of a sorted table.
+        sample_query = f"{select_query} WHERE rowid >= {sample_start} AND rowid < {sample_start + sample_rows}"
+        arrow_options = None
+        if args.parquet_writer == "arrow":
+            sort_keys = SORT_KEYS[args.benchmark_type].get(table_name, ()) if args.sort_tables else ()
+            arrow_options = choose_arrow_parquet_options(conn, sample_query, sort_keys, args.data_page_bytes)
         if args.target_file_bytes:
             rows_per_file, rows_per_row_group = rows_for_target_file(
-                conn, select_query, row_count, rows_per_row_group, args.target_file_bytes
+                conn,
+                sample_query,
+                sample_rows,
+                row_count,
+                rows_per_row_group,
+                args.target_file_bytes,
+                args.duckdb_parquet_version,
+                arrow_options,
             )
             if args.verbose:
                 print(
@@ -442,28 +466,31 @@ def plan_export_tasks(args, row_group_rows, conn):
                     query=partition_query,
                     file_path=f"{table_data_dir}/{table_name}-{part + 1}.parquet",
                     rows_per_row_group=rows_per_row_group,
+                    parquet_version=args.duckdb_parquet_version,
+                    arrow_options=arrow_options,
                 )
             )
     return tasks
 
 
-def rows_for_target_file(conn, select_query, row_count, rows_per_row_group, target_file_bytes):
+def rows_for_target_file(
+    conn,
+    sample_query,
+    sample_rows,
+    row_count,
+    rows_per_row_group,
+    target_file_bytes,
+    parquet_version,
+    arrow_options,
+):
     """Return (rows per file, rows per row group) so that each file weighs about target_file_bytes.
 
-    Compressed size per row is measured on two row groups from the middle of the table, which is
-    representative of a sorted table. Files that would hold more than one row group are split into
-    equal row groups no larger than rows_per_row_group.
+    Compressed size per row is measured by writing the sample with the export's writer. Files that would
+    hold more than one row group are split into equal row groups no larger than rows_per_row_group.
     """
-    sample_rows = min(row_count, 2 * rows_per_row_group)
-    start_row = (row_count - sample_rows) // 2
     with tempfile.TemporaryDirectory() as tmp_dir:
         sample_path = Path(tmp_dir) / "sample.parquet"
-        copy_to_parquet(
-            f"{select_query} WHERE rowid >= {start_row} AND rowid < {start_row + sample_rows}",
-            str(sample_path),
-            rows_per_row_group,
-            conn,
-        )
+        write_parquet(sample_query, str(sample_path), rows_per_row_group, conn, parquet_version, arrow_options)
         bytes_per_row = sample_path.stat().st_size / max(sample_rows, 1)
 
     rows_per_file = min(max(int(target_file_bytes / bytes_per_row), 1), row_count)
@@ -477,12 +504,21 @@ def write_part(task, root_conn):
     try:
         conn = root_conn.cursor()
         try:
-            copy_to_parquet(task.query, str(partial_path), task.rows_per_row_group, conn)
+            write_parquet(
+                task.query, str(partial_path), task.rows_per_row_group, conn, task.parquet_version, task.arrow_options
+            )
         finally:
             conn.close()
         os.replace(partial_path, task.file_path)
     finally:
         partial_path.unlink(missing_ok=True)
+
+
+def write_parquet(query, file_path, rows_per_row_group, conn, parquet_version, arrow_options):
+    if arrow_options is None:
+        copy_to_parquet(query, file_path, rows_per_row_group, conn, parquet_version)
+    else:
+        write_parquet_with_arrow(query, file_path, rows_per_row_group, conn, arrow_options)
 
 
 def get_tpchgen_codec_args(codec_defs, table_name):
@@ -696,6 +732,31 @@ if __name__ == "__main__":
         default=None,
         help="Approximate compressed Parquet file size in bytes. Overrides --max-rows-per-file. "
         "DuckDB generation only.",
+    )
+    parser.add_argument(
+        "--duckdb-parquet-version",
+        type=int,
+        choices=[1, 2],
+        required=False,
+        default=1,
+        help="Parquet format version for DuckDB generation. Version 2 enables the DELTA and "
+        "BYTE_STREAM_SPLIT encodings.",
+    )
+    parser.add_argument(
+        "--parquet-writer",
+        choices=["duckdb", "arrow"],
+        required=False,
+        default="duckdb",
+        help="Parquet writer for DuckDB generation. DuckDB writes one page per column chunk; arrow writes "
+        "Snappy pages of at most --data-page-bytes, with DELTA_BINARY_PACKED for integer, date, and decimal "
+        "columns.",
+    )
+    parser.add_argument(
+        "--data-page-bytes",
+        type=int,
+        required=False,
+        default=1024 * 1024,
+        help="Approximate data page size in bytes for --parquet-writer arrow. 1MB by default.",
     )
     parser.add_argument(
         "--memory-limit",

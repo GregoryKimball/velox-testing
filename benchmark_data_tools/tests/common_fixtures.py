@@ -33,6 +33,9 @@ class DataGenArgs:
     memory_limit: int | None = None
     sort_tables: bool = False
     target_file_bytes: int | None = None
+    duckdb_parquet_version: int = 1
+    parquet_writer: str = "duckdb"
+    data_page_bytes: int = 1024 * 1024
     codec_definitions: str = None
     register: bool = False
     register_machine: str = None
