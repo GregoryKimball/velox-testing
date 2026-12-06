@@ -19,6 +19,7 @@ import psutil
 from duckdb_utils import copy_to_parquet, get_select_query, init_benchmark_tables
 from register_storage_config import register_storage_config
 from row_group_sizing import row_group_row_count_probe
+from table_sort_keys import SORT_KEYS
 
 _INTEGER_TYPES = frozenset(("INTEGER", "BIGINT", "SMALLINT", "TINYINT", "HUGEINT", "INT"))
 _HIGH_CARD_NDV_THRESHOLD = 0.99
@@ -84,7 +85,8 @@ def generate_partition(
 def generate_data_files(args):
     use_default_generator = args.use_duckdb is None
     if use_default_generator:
-        args.use_duckdb = args.benchmark_type == "tpcds"
+        # tpchgen-cli cannot sort or size files by bytes, so those options select DuckDB.
+        args.use_duckdb = args.benchmark_type == "tpcds" or args.sort_tables or bool(args.target_file_bytes)
     elif args.benchmark_type == "tpcds" and not args.use_duckdb:
         # TODO: Add a TPC-DS tpcgen-cli generation path before allowing this override.
         raise ValueError("--no-use-duckdb is not supported for TPC-DS generation")
@@ -100,6 +102,15 @@ def generate_data_files(args):
 
     if args.memory_limit is not None and args.memory_limit <= 0:
         raise ValueError("--memory-limit must be a positive byte count")
+
+    if args.sort_tables and args.benchmark_type not in SORT_KEYS:
+        raise ValueError(f"--sort-tables is not supported for {args.benchmark_type.upper()}")
+
+    if (args.sort_tables or args.target_file_bytes) and not args.use_duckdb:
+        raise ValueError("--sort-tables and --target-file-bytes require DuckDB generation")
+
+    if args.target_file_bytes is not None and args.target_file_bytes <= 0:
+        raise ValueError("--target-file-bytes must be a positive byte count")
 
     if args.benchmark_type == "tpcds" or args.use_duckdb:
         if args.memory_limit is None:
@@ -257,6 +268,10 @@ def write_metadata(args, codec_defs=None, generator_version=None):
         "max_rows_per_file": args.max_rows_per_file,
         "approx_row_group_bytes": args.approx_row_group_bytes,
     }
+    if args.target_file_bytes:
+        metadata["target_file_bytes"] = args.target_file_bytes
+    if args.sort_tables:
+        metadata["sort_keys"] = {table: list(keys) for table, keys in SORT_KEYS[args.benchmark_type].items()}
     if codec_defs is not None:
         metadata["codec_definitions"] = codec_defs
 
@@ -279,6 +294,8 @@ def generate_data_files_with_duckdb(args):
             row_group_rows = materialize_tables(args, conn, probe_memory_limit)
             # The probe has exited, so the main connection can use the full memory budget.
             conn.execute(f"SET memory_limit='{args.memory_limit}B'")
+            if args.sort_tables:
+                sort_tables(args, conn)
             export_tables(args, row_group_rows, conn)
 
     write_metadata(args, generator_version=duckdb.__version__)
@@ -322,11 +339,32 @@ def materialize_tables(args, conn, probe_memory_limit):
         return row_group_rows
 
 
-def configure_duckdb_export(conn, num_threads):
+def sort_tables(args, conn):
+    """Rewrite each table in sort-key order so that rowid ranges are contiguous sort-key ranges."""
+    conn.execute(f"SET threads={args.num_threads}")
+    conn.execute("SET preserve_insertion_order=true")
+    sort_keys = SORT_KEYS[args.benchmark_type]
+    for (table_name,) in conn.sql("SHOW TABLES").fetchall():
+        keys = sort_keys.get(table_name)
+        if not keys:
+            continue
+        if args.verbose:
+            print(f"Sorting '{table_name}' by {', '.join(keys)}", flush=True)
+        sorted_name = f"{table_name}__sorted"
+        conn.execute(
+            f"CREATE TABLE {sorted_name} AS SELECT * FROM {table_name} "
+            f"ORDER BY {', '.join(f'{key} ASC NULLS LAST' for key in keys)}"
+        )
+        conn.execute(f"DROP TABLE {table_name}")
+        conn.execute(f"ALTER TABLE {sorted_name} RENAME TO {table_name}")
+        conn.execute("CHECKPOINT")
+
+
+def configure_duckdb_export(conn, num_threads, preserve_order):
     """Apply production DuckDB settings immediately before Parquet export."""
     conn.execute(f"SET threads={num_threads}")
-    # Allow unordered exports to increase export speed.
-    conn.execute("SET preserve_insertion_order=false")
+    # Allow unordered exports to increase export speed unless files must keep the table's sort order.
+    conn.execute(f"SET preserve_insertion_order={str(preserve_order).lower()}")
 
 
 class ExportTask(NamedTuple):
@@ -345,7 +383,7 @@ def export_tables(args, row_group_rows, conn):
         return
 
     num_tasks = len(tasks)
-    configure_duckdb_export(conn, args.num_threads)
+    configure_duckdb_export(conn, args.num_threads, args.sort_tables)
     if num_tasks == 1:
         write_part(tasks[0], conn)
         return
@@ -379,14 +417,25 @@ def plan_export_tasks(args, row_group_rows, conn):
         select_query = get_select_query(table_name, args.convert_decimals_to_floats, conn)
         row_count = conn.sql(f"SELECT COUNT(*) FROM {table_name}").fetchone()[0]
         estimated_rows_per_row_group = row_group_rows.get(table_name, row_count)
-        rows_per_row_group = min(estimated_rows_per_row_group, row_count)
-        num_partitions = max(math.ceil(row_count / args.max_rows_per_file), 1) if args.max_rows_per_file else 1
+        rows_per_row_group = max(min(estimated_rows_per_row_group, row_count), 1)
+        rows_per_file = args.max_rows_per_file
+        if args.target_file_bytes:
+            rows_per_file, rows_per_row_group = rows_for_target_file(
+                conn, select_query, row_count, rows_per_row_group, args.target_file_bytes
+            )
+            if args.verbose:
+                print(
+                    f"Splitting '{table_name}' into files of {rows_per_file:,} rows "
+                    f"with {rows_per_row_group:,}-row row groups",
+                    flush=True,
+                )
+        num_partitions = max(math.ceil(row_count / rows_per_file), 1) if rows_per_file else 1
 
         for part in range(num_partitions):
             partition_query = select_query
             if num_partitions > 1:
-                start_row = part * args.max_rows_per_file
-                partition_query += f" WHERE rowid >= {start_row} AND rowid < {start_row + args.max_rows_per_file}"
+                start_row = part * rows_per_file
+                partition_query += f" WHERE rowid >= {start_row} AND rowid < {start_row + rows_per_file}"
             tasks.append(
                 ExportTask(
                     table_name=table_name,
@@ -396,6 +445,30 @@ def plan_export_tasks(args, row_group_rows, conn):
                 )
             )
     return tasks
+
+
+def rows_for_target_file(conn, select_query, row_count, rows_per_row_group, target_file_bytes):
+    """Return (rows per file, rows per row group) so that each file weighs about target_file_bytes.
+
+    Compressed size per row is measured on two row groups from the middle of the table, which is
+    representative of a sorted table. Files that would hold more than one row group are split into
+    equal row groups no larger than rows_per_row_group.
+    """
+    sample_rows = min(row_count, 2 * rows_per_row_group)
+    start_row = (row_count - sample_rows) // 2
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        sample_path = Path(tmp_dir) / "sample.parquet"
+        copy_to_parquet(
+            f"{select_query} WHERE rowid >= {start_row} AND rowid < {start_row + sample_rows}",
+            str(sample_path),
+            rows_per_row_group,
+            conn,
+        )
+        bytes_per_row = sample_path.stat().st_size / max(sample_rows, 1)
+
+    rows_per_file = min(max(int(target_file_bytes / bytes_per_row), 1), row_count)
+    num_row_groups = math.ceil(rows_per_file / rows_per_row_group)
+    return rows_per_file, math.ceil(rows_per_file / num_row_groups)
 
 
 def write_part(task, root_conn):
@@ -607,6 +680,22 @@ if __name__ == "__main__":
         required=False,
         default=128 * 1024 * 1024,
         help="Approximate row group size in bytes. 128MB by default.",
+    )
+    parser.add_argument(
+        "--sort-tables",
+        action="store_true",
+        required=False,
+        default=False,
+        help="Sort each table by its keys in table_sort_keys.py before export, so that every file and row "
+        "group holds a contiguous key range. Selects DuckDB generation.",
+    )
+    parser.add_argument(
+        "--target-file-bytes",
+        type=int,
+        required=False,
+        default=None,
+        help="Approximate compressed Parquet file size in bytes. Overrides --max-rows-per-file. "
+        "DuckDB generation only.",
     )
     parser.add_argument(
         "--memory-limit",

@@ -31,6 +31,8 @@ class DataGenArgs:
     keep_original_dataset: bool
     approx_row_group_bytes: int
     memory_limit: int | None = None
+    sort_tables: bool = False
+    target_file_bytes: int | None = None
     codec_definitions: str = None
     register: bool = False
     register_machine: str = None
